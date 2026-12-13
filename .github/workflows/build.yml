@@ -1,0 +1,379 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.keymapper"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.keymapper"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Key Mapper" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".EditorActivity" android:screenOrientation="landscape" />
+                  <service android:name=".MapperService" android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p 'app/src/main/java/com/example/keymapper'
+          cat > 'app/src/main/java/com/example/keymapper/Cfg.kt' <<'EOF'
+          package com.example.keymapper
+
+          import android.content.Context
+          import android.view.KeyEvent
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          class Btn(val id: String, val label: String, var x: Float, var y: Float, var key: Int)
+
+          object Cfg {
+              val dirIds = listOf("up", "down", "left", "right")
+              var buttons = mutableListOf<Btn>()
+              var sens = 1.5f          // чувствительность мыши
+              var radius = 0.12f       // радиус джойстика (доля высоты экрана)
+              var toggleKey = KeyEvent.KEYCODE_F8
+
+              private fun defaults() = mutableListOf(
+                  Btn("up", "Вперёд", 0f, 0f, KeyEvent.KEYCODE_W),
+                  Btn("left", "Влево", 0f, 0f, KeyEvent.KEYCODE_A),
+                  Btn("down", "Назад", 0f, 0f, KeyEvent.KEYCODE_S),
+                  Btn("right", "Вправо", 0f, 0f, KeyEvent.KEYCODE_D),
+                  Btn("joy", "Джойстик (центр)", 0.15f, 0.72f, 0),
+                  Btn("cam", "Камера (центр области)", 0.70f, 0.45f, 0),
+                  Btn("fire", "Огонь (ЛКМ)", 0.88f, 0.62f, 0),
+                  Btn("scope", "Прицел (ПКМ)", 0.80f, 0.45f, 0),
+                  Btn("jump", "Прыжок", 0.92f, 0.80f, KeyEvent.KEYCODE_SPACE),
+                  Btn("reload", "Перезарядка", 0.75f, 0.85f, KeyEvent.KEYCODE_R),
+                  Btn("crouch", "Присесть", 0.84f, 0.88f, KeyEvent.KEYCODE_CTRL_LEFT),
+                  Btn("use", "Действие (бомба и т.д.)", 0.60f, 0.80f, KeyEvent.KEYCODE_E),
+                  Btn("w1", "Оружие 1", 0.40f, 0.08f, KeyEvent.KEYCODE_1),
+                  Btn("w2", "Оружие 2", 0.46f, 0.08f, KeyEvent.KEYCODE_2),
+                  Btn("w3", "Оружие 3 (нож)", 0.52f, 0.08f, KeyEvent.KEYCODE_3),
+                  Btn("w4", "Оружие 4", 0.58f, 0.08f, KeyEvent.KEYCODE_4),
+                  Btn("w5", "Оружие 5", 0.64f, 0.08f, KeyEvent.KEYCODE_5),
+              )
+
+              fun get(id: String) = buttons.first { it.id == id }
+
+              fun load(ctx: Context) {
+                  buttons = defaults()
+                  val s = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getString("json", null) ?: return
+                  try {
+                      val o = JSONObject(s)
+                      sens = o.optDouble("sens", sens.toDouble()).toFloat()
+                      radius = o.optDouble("radius", radius.toDouble()).toFloat()
+                      toggleKey = o.optInt("toggle", toggleKey)
+                      val a = o.getJSONArray("b")
+                      for (i in 0 until a.length()) {
+                          val j = a.getJSONObject(i)
+                          buttons.firstOrNull { it.id == j.getString("id") }?.apply {
+                              x = j.getDouble("x").toFloat(); y = j.getDouble("y").toFloat(); key = j.getInt("k")
+                          }
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              fun save(ctx: Context) {
+                  val a = JSONArray()
+                  buttons.forEach { a.put(JSONObject().put("id", it.id).put("x", it.x.toDouble()).put("y", it.y.toDouble()).put("k", it.key)) }
+                  val o = JSONObject().put("sens", sens.toDouble()).put("radius", radius.toDouble()).put("toggle", toggleKey).put("b", a)
+                  ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).edit().putString("json", o.toString()).apply()
+              }
+
+              fun keyName(k: Int) = if (k == 0) "—" else KeyEvent.keyCodeToString(k).removePrefix("KEYCODE_")
+          }
+          EOF
+          mkdir -p 'app/src/main/java/com/example/keymapper'
+          cat > 'app/src/main/java/com/example/keymapper/EditorActivity.kt' <<'EOF'
+          package com.example.keymapper
+
+          import android.app.Activity
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.os.Bundle
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.hypot
+
+          class EditorActivity : Activity() {
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  Cfg.load(this)
+                  setContentView(EditorView(this))
+              }
+          }
+
+          /** Перетаскивай маркеры так, чтобы они совпали с кнопками HUD в игре. */
+          class EditorView(ctx: Context) : View(ctx) {
+              private val items = Cfg.buttons.filter { it.id !in Cfg.dirIds }
+              private var drag: Btn? = null
+              private val circle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(160, 90, 160, 255) }
+              private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 26f; textAlign = Paint.Align.CENTER }
+
+              override fun onDraw(c: Canvas) {
+                  c.drawColor(0xFF101018.toInt())
+                  text.color = Color.GRAY
+                  c.drawText("Перетащи маркеры на места кнопок игры. Сохраняется автоматически.", width / 2f, 40f, text)
+                  text.color = Color.WHITE
+                  for (b in items) {
+                      c.drawCircle(b.x * width, b.y * height, 38f, circle)
+                      c.drawText(b.label, b.x * width, b.y * height - 46f, text)
+                  }
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> drag = items.minByOrNull { hypot(it.x * width - e.x, it.y * height - e.y) }
+                          ?.takeIf { hypot(it.x * width - e.x, it.y * height - e.y) < 110 }
+                      MotionEvent.ACTION_MOVE -> drag?.let { it.x = (e.x / width).coerceIn(0f, 1f); it.y = (e.y / height).coerceIn(0f, 1f); invalidate() }
+                      MotionEvent.ACTION_UP -> { drag = null; Cfg.save(context) }
+                  }
+                  return true
+              }
+          }
+          EOF
+          mkdir -p 'app/src/main/java/com/example/keymapper'
+          cat > 'app/src/main/java/com/example/keymapper/MainActivity.kt' <<'EOF'
+          package com.example.keymapper
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.KeyEvent
+          import android.view.ViewGroup
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private lateinit var list: LinearLayout
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  Cfg.load(this)
+                  val sv = ScrollView(this)
+                  list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 48, 32, 48) }
+                  sv.addView(list); setContentView(sv)
+              }
+
+              override fun onResume() { super.onResume(); build() }
+
+              private fun tv(t: String, size: Float = 16f) = TextView(this).apply { text = t; textSize = size; setPadding(0, 12, 0, 12) }
+              private fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
+
+              private fun build() {
+                  list.removeAllViews()
+                  list.addView(tv("Key Mapper", 26f))
+                  list.addView(tv("1) Включи службу: Спец. возможности → Key Mapper.\n2) Подключи клавиатуру и мышь.\n3) Открой игру и нажми клавишу переключения.\nРаскладка работает через службу спец. возможностей: клавиши и мышь превращаются в касания экрана."))
+                  list.addView(btn("Открыть настройки спец. возможностей") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+                  list.addView(btn("Расставить кнопки на экране (редактор)") { startActivity(Intent(this, EditorActivity::class.java)) })
+
+                  list.addView(tv("Чувствительность мыши"))
+                  list.addView(SeekBar(this).apply {
+                      max = 100; progress = (Cfg.sens * 20).toInt().coerceIn(1, 100)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar, p: Int, u: Boolean) { Cfg.sens = maxOf(p, 1) / 20f; Cfg.save(this@MainActivity) }
+                          override fun onStartTrackingTouch(sb: SeekBar) {}
+                          override fun onStopTrackingTouch(sb: SeekBar) {}
+                      })
+                  })
+                  list.addView(tv("Радиус джойстика"))
+                  list.addView(SeekBar(this).apply {
+                      max = 100; progress = (Cfg.radius * 400).toInt().coerceIn(1, 100)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar, p: Int, u: Boolean) { Cfg.radius = maxOf(p, 1) / 400f; Cfg.save(this@MainActivity) }
+                          override fun onStartTrackingTouch(sb: SeekBar) {}
+                          override fun onStopTrackingTouch(sb: SeekBar) {}
+                      })
+                  })
+
+                  list.addView(tv("Клавиши (нажми кнопку, затем нужную клавишу)", 18f))
+                  list.addView(keyRow("Вкл/выкл раскладку", Cfg.toggleKey) { Cfg.toggleKey = it })
+                  Cfg.buttons.filter { it.id !in listOf("joy", "cam", "fire", "scope") }.forEach { b ->
+                      list.addView(keyRow(b.label, b.key) { b.key = it })
+                  }
+                  list.addView(tv("Мышь: ЛКМ — огонь, ПКМ — прицел, колёсико — смена оружия, движение — камера."))
+              }
+
+              private fun keyRow(label: String, key: Int, set: (Int) -> Unit): LinearLayout {
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row.addView(TextView(this).apply { text = label; textSize = 16f }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  val b = Button(this).apply { text = Cfg.keyName(key) }
+                  b.setOnClickListener {
+                      AlertDialog.Builder(this).setMessage("Нажми клавишу для: $label")
+                          .setNegativeButton("Очистить") { _, _ -> set(0); Cfg.save(this); build() }
+                          .setOnKeyListener { d, code, ev ->
+                              if (ev.action == KeyEvent.ACTION_DOWN && code != KeyEvent.KEYCODE_BACK) { set(code); Cfg.save(this); d.dismiss(); build(); true } else false
+                          }.show()
+                  }
+                  row.addView(b)
+                  return row
+              }
+          }
+          EOF
+          mkdir -p 'app/src/main/java/com/example/keymapper'
+          cat > 'app/src/main/java/com/example/keymapper/MapperService.kt' <<'EOF'
+          package com.example.keymapper
+
+          import android.accessibilityservice.AccessibilityService
+          import android.graphics.PixelFormat
+          import android.os.Handler
+          import android.os.Looper
+          import android.util.DisplayMetrics
+          import android.view.*
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Toast
+          import kotlin.math.abs
+          import kotlin.math.hypot
+          import kotlin.math.max
+          import kotlin.math.min
+
+          class MapperService : AccessibilityService() {
+              companion object { var inst: MapperService? = null }
+
+              private lateinit var eng: TouchEngine
+              private val h = Handler(Looper.getMainLooper())
+              private var on = false
+              private var overlay: View? = null
+              private val pressed = HashSet<String>()
+              private var camId = "cam0"; private var camN = 0
+              private var camX = 0f; private var camY = 0f
+              private var tapN = 0
+              private var curWeapon = 0
+              private var lastButtons = 0
+              private val camIdle = Runnable { if (eng.has(camId)) eng.up(camId) }
+
+              private fun W(): Float { val d = DisplayMetrics(); (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(d); return max(d.widthPixels, d.heightPixels).toFloat() }
+              private fun H(): Float { val d = DisplayMetrics(); (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(d); return min(d.widthPixels, d.heightPixels).toFloat() }
+
+              override fun onServiceConnected() { inst = this; Cfg.load(this); eng = TouchEngine(this) }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              override fun onDestroy() { setOn(false); inst = null; super.onDestroy() }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+              fun setOn(v: Boolean) {
+                  if (v == on) return
+                  on = v
+                  if (v) {
+                      Cfg.load(this)
+                      val view = object : View(this) {
+                          init {
+                              isFocusable = true; isFocusableInTouchMode = true
+                              setOnCapturedPointerListener { _, ev -> onMouse(ev); true }
+                          }
+                      }
+                      val lp = WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT)
+                      (getSystemService(WINDOW_SERVICE) as WindowManager).addView(view, lp)
+                      overlay = view
+                      view.post { view.requestFocus(); view.requestPointerCapture() }
+                      toast("Раскладка ВКЛ (${Cfg.keyName(Cfg.toggleKey)} — выключить)")
+                  } else {
+                      overlay?.let { it.releasePointerCapture(); (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
+                      overlay = null; pressed.clear(); eng.releaseAll()
+                      toast("Раскладка ВЫКЛ")
+                  }
+              }
+
+              override fun onKeyEvent(e: KeyEvent): Boolean {
+                  if (e.keyCode == Cfg.toggleKey) { if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) setOn(!on); return true }
+                  if (!on) return false
+                  val b = Cfg.buttons.firstOrNull { it.key == e.keyCode } ?: return false
+                  if (e.repeatCount > 0) return true
+                  val down = e.action == KeyEvent.ACTION_DOWN
+                  if (b.id in Cfg.dirIds) {
+                      if (down) pressed.add(b.id) else pressed.remove(b.id)
+                      updateJoy()
+                  } else {
+                      val id = "k_" + b.id
+                      if (down) { eng.down(id, b.x * W(), b.y * H()); if (b.id.startsWith("w")) curWeapon = b.id.substring(1).toInt() - 1 }
+                      else eng.up(id)
+                  }
+                  return true
+              }
+
+              private fun updateJoy() {
+                  var dx = 0f; var dy = 0f
+                  if ("up" in pressed) dy -= 1; if ("down" in pressed) dy += 1
+                  if ("left" in pressed) dx -= 1; if ("right" in pressed) dx += 1
+                  if (dx == 0f && dy == 0f) { eng.up("joy"); return }
+                  val l = hypot(dx, dy); val j = Cfg.get("joy"); val r = Cfg.radius * H()
+                  val cx = j.x * W(); val cy = j.y * H()
+                  if (!eng.has("joy")) eng.down("joy", cx, cy)
+                  eng.move("joy", cx + dx / l * r, cy + dy / l * r)
+              }
+
+              private fun onMouse(ev: MotionEvent) {
+                  // кнопки мыши
+                  val bs = ev.buttonState
+                  val ch = bs xor lastButtons; lastButtons = bs
+                  if (ch and MotionEvent.BUTTON_PRIMARY != 0) mouseBtn("fire", bs and MotionEvent.BUTTON_PRIMARY != 0)
+                  if (ch and MotionEvent.BUTTON_SECONDARY != 0) mouseBtn("scope", bs and MotionEvent.BUTTON_SECONDARY != 0)
+                  // колёсико = смена оружия
+                  val sc = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                  if (sc != 0f) {
+                      curWeapon = ((curWeapon + (if (sc < 0) 1 else -1)) + 5) % 5
+                      val w = Cfg.get("w" + (curWeapon + 1)); val id = "tap" + (tapN++)
+                      eng.down(id, w.x * W(), w.y * H()); h.postDelayed({ eng.up(id) }, 70)
+                  }
+                  // движение = камера
+                  if (ev.actionMasked == MotionEvent.ACTION_MOVE || ev.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
+                      val dx = ev.x; val dy = ev.y
+                      if (dx != 0f || dy != 0f) moveCam(dx, dy)
+                  }
+              }
